@@ -1,0 +1,547 @@
+#include <Wire.h>
+#include <Adafruit_Sensor.h>
+#include <Adafruit_BMP085_U.h>
+#include <DHT.h>
+#include <BH1750.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266HTTPClient.h>
+#include <ArduinoJson.h>
+#include <time.h>
+#include <WiFiClient.h>
+#include <map>
+
+extern "C" {
+  #include "user_interface.h"
+}
+
+#include "secrets.h"   // ✅ 把 Wi-Fi 密碼移到這裡（加分：資訊安全）
+
+// ==== OLED 設定 ====
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// ==== 感測器設定 ====
+#define DHTPIN 2
+#define DHTTYPE DHT11
+DHT dht(DHTPIN, DHTTYPE);
+Adafruit_BMP085_Unified bmp = Adafruit_BMP085_Unified(10085);
+BH1750 lightMeter;
+
+// ==== 模式列舉 ====
+enum WiFiModeState { MODE_OFFLINE, MODE_STA, MODE_AP };
+WiFiModeState currentMode = MODE_OFFLINE;
+
+// ==== Web Server ====
+ESP8266WebServer server(80);
+
+// ==== 地點資訊 ====
+String locationInfo = "-";
+
+// ==== STA 訪客紀錄 ====
+std::map<String, unsigned long> staVisitors;
+unsigned long VISITOR_TIMEOUT = 30000; // 30 秒
+
+// ==== AP 無人連線計時 ====
+unsigned long lastAPClientTime = 0;
+// ✅ 原本 15 秒太短，手機連上/打開瀏覽器常常來不及 → 加分：提高可用性
+unsigned long AP_TIMEOUT = 60000; // 60 秒
+
+// ==== 環境數據暫存 (STA 模式專用) ====
+#define MAX_DATA_POINTS 600   // 600筆，2秒/筆 ≈ 20分鐘
+struct EnvData {
+  float temp;
+  float humi;
+  float pres;
+  float lux;
+  int clients;
+  unsigned long timestamp; // epoch seconds
+};
+EnvData envDB[MAX_DATA_POINTS];
+int dbIndex = 0;
+bool dbFilled = false;
+
+// ==== 感測器最新數值 ====
+float temp = NAN, humidity = NAN, pressure = NAN, lux = NAN;
+int clients = 0;
+
+// ==== 更新感測器定時 ====
+unsigned long lastSensorUpdate = 0;
+unsigned long sensorInterval = 2000; // 2 秒更新一次
+
+// ==== OLED 更新定時 ====
+unsigned long lastOLEDUpdate = 0;
+unsigned long oledInterval = 500;
+
+// ===== 工具：AP 連線數 =====
+uint8_t getAPClientCount() {
+  return wifi_softap_get_station_num();
+}
+
+// ===== 工具：STA 訪客數（含超時清理）=====
+int getSTAClientCount() {
+  unsigned long now = millis();
+  for (auto it = staVisitors.begin(); it != staVisitors.end(); ) {
+    if (now - it->second > VISITOR_TIMEOUT) it = staVisitors.erase(it);
+    else ++it;
+  }
+  return (int)staVisitors.size();
+}
+
+// ===== 工具：記錄訪客（只在 STA）=====
+void recordVisitor() {
+  if (currentMode == MODE_STA) {
+    String ip = server.client().remoteIP().toString();
+    staVisitors[ip] = millis();
+  }
+}
+
+// ===== 工具：抓地點（依 IP 推估，展示用途）=====
+void getLocationFromIP() {
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFiClient client;
+    HTTPClient http;
+
+    // ⚠️ ip-api 免費版多為 HTTP（非 HTTPS）
+    http.begin(client, "http://ip-api.com/json/");
+    int httpCode = http.GET();
+    if (httpCode == HTTP_CODE_OK) {
+      String payload = http.getString();
+      DynamicJsonDocument doc(1024);
+      DeserializationError err = deserializeJson(doc, payload);
+      if (!err) {
+        locationInfo = String(doc["country"].as<const char*>()) + " " +
+                       String(doc["regionName"].as<const char*>()) + " " +
+                       String(doc["city"].as<const char*>());
+      }
+      Serial.println("Location: " + locationInfo);
+    }
+    http.end();
+  }
+}
+
+// ===== 工具：存入 ring buffer（STA 才存）=====
+void pushEnvDB(float t, float h, float p, float l, int c, unsigned long ts) {
+  envDB[dbIndex] = {t, h, p, l, c, ts};
+  dbIndex++;
+  if (dbIndex >= MAX_DATA_POINTS) {
+    dbIndex = 0;
+    dbFilled = true;
+  }
+}
+
+// ===== 工具：取得資料庫有效筆數 =====
+int dbCount() {
+  return dbFilled ? MAX_DATA_POINTS : dbIndex;
+}
+
+// ===== 工具：把第 k 新的資料（0=最新）轉成實際 index =====
+int dbIndexFromNewest(int k) {
+  int count = dbCount();
+  if (count <= 0) return -1;
+  if (k < 0) k = 0;
+  if (k >= count) k = count - 1;
+
+  // 最新資料位置：dbIndex - 1（若 dbIndex=0 則最新在 MAX-1）
+  int newest = dbIndex - 1;
+  if (newest < 0) newest = MAX_DATA_POINTS - 1;
+
+  int idx = newest - k;
+  if (idx < 0) idx += MAX_DATA_POINTS;
+  return idx;
+}
+
+// ===== Web：主頁 HTML（含折線圖）=====
+void handleRoot() {
+  recordVisitor();
+
+  String html = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset='UTF-8'>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP8266 氣象監控</title>
+<style>
+  body{font-family:Arial,sans-serif;text-align:center;background:#f0f4f8;color:#333;margin:0;padding:16px}
+  h1{font-size:22px;margin:10px 0}
+  .row{display:flex;flex-wrap:wrap;gap:10px;justify-content:center}
+  .card{font-size:16px;padding:10px 12px;border-radius:10px;background:#fff;min-width:170px;box-shadow:0 6px 18px rgba(0,0,0,.06)}
+  #time{font-size:14px;color:#666;margin:6px 0}
+  .alert{color:#d11;font-weight:bold;margin:8px 0;display:none}
+  canvas{background:#fff;border-radius:12px;box-shadow:0 6px 18px rgba(0,0,0,.06);max-width:900px;width:100%;height:260px}
+  .small{font-size:12px;color:#666;margin-top:8px}
+  .pill{display:inline-block;padding:6px 10px;border-radius:999px;background:#fff;box-shadow:0 6px 18px rgba(0,0,0,.06);margin:6px 4px;font-size:13px}
+</style>
+</head>
+<body>
+<h1>ESP8266 隨身氣象站</h1>
+
+<div id="alert" class="alert">⚠️ ALERT：溫溼度超出設定範圍</div>
+<div class="row">
+  <div class="card">模式：<span id="mode">-</span></div>
+  <div class="card">Clients：<span id="clients">-</span></div>
+  <div class="card">位置：<span id="location">-</span></div>
+</div>
+<div id="time">-</div>
+
+<div class="row">
+  <div class="card">溫度：<span id="temp">-</span> °C</div>
+  <div class="card">濕度：<span id="humi">-</span> %</div>
+  <div class="card">氣壓：<span id="pres">-</span> hPa</div>
+  <div class="card">光照：<span id="lux">-</span> lx</div>
+</div>
+
+<div style="margin:14px auto;max-width:900px">
+  <canvas id="chart" width="900" height="260"></canvas>
+  <div class="small">歷史資料：最近 <span id="histN">120</span> 筆（每 2 秒 1 筆約 4 分鐘）</div>
+  <div>
+    <span class="pill">Temp</span>
+    <span class="pill">Humi</span>
+    <span class="pill">Pres</span>
+    <span class="pill">Lux</span>
+  </div>
+</div>
+
+<script>
+const N = 120; // 折線圖取樣筆數
+document.getElementById('histN').innerText = N;
+
+async function updateNow(){
+  const d = await fetch('/data').then(r=>r.json());
+  document.getElementById('mode').innerText = d.mode;
+  document.getElementById('time').innerText = d.time;
+  document.getElementById('temp').innerText = (d.temp ?? '-');
+  document.getElementById('humi').innerText = (d.humi ?? '-');
+  document.getElementById('pres').innerText = (d.pres ?? '-');
+  document.getElementById('lux').innerText  = (d.lux ?? '-');
+  document.getElementById('location').innerText = d.location ?? '-';
+  document.getElementById('clients').innerText = d.clients ?? '-';
+  document.getElementById('alert').style.display = d.alert ? 'block' : 'none';
+}
+
+function drawChart(series){
+  const c = document.getElementById('chart');
+  const ctx = c.getContext('2d');
+  const W = c.width, H = c.height;
+
+  ctx.clearRect(0,0,W,H);
+
+  // padding
+  const padL=44, padR=14, padT=12, padB=24;
+  const plotW = W-padL-padR, plotH = H-padT-padB;
+
+  // axes
+  ctx.beginPath();
+  ctx.moveTo(padL, padT);
+  ctx.lineTo(padL, H-padB);
+  ctx.lineTo(W-padR, H-padB);
+  ctx.stroke();
+
+  // pick values (use temp by default for scaling, but we draw 4 lines with normalized per-series)
+  // We'll draw 4 panels in one: normalize each series to its own min/max for visibility (easy + stable).
+  function drawLine(vals, offset){
+    if(vals.length<2) return;
+    let min=Infinity, max=-Infinity;
+    for(const v of vals){ if(typeof v==='number'){ if(v<min)min=v; if(v>max)max=v; } }
+    if(!isFinite(min) || !isFinite(max) || min===max){ min-=1; max+=1; }
+    ctx.beginPath();
+    for(let i=0;i<vals.length;i++){
+      const v=vals[i];
+      if(typeof v!=='number') continue;
+      const x = padL + (i/(vals.length-1))*plotW;
+      const yN = (v-min)/(max-min);
+      const y = padT + (1-yN)*plotH;
+      if(i===0) ctx.moveTo(x,y);
+      else ctx.lineTo(x,y);
+    }
+    ctx.stroke();
+    // label
+    ctx.fillText(offset, padL+4, padT+12+ (offset==='Temp'?0: offset==='Humi'?12: offset==='Pres'?24:36));
+  }
+
+  // Draw four lines (default stroke color)
+  ctx.font = "12px Arial";
+  ctx.fillText("Temp", padL+4, padT+12);
+  ctx.fillText("Humi", padL+4, padT+24);
+  ctx.fillText("Pres", padL+4, padT+36);
+  ctx.fillText("Lux",  padL+4, padT+48);
+
+  drawLine(series.temp, "Temp");
+  drawLine(series.humi, "Humi");
+  drawLine(series.pres, "Pres");
+  drawLine(series.lux,  "Lux");
+
+  // X label
+  ctx.fillText("old → new", W/2 - 28, H-6);
+}
+
+async function updateHistory(){
+  const j = await fetch('/history?n='+N).then(r=>r.json());
+  const temp=[], humi=[], pres=[], lux=[];
+  for(const p of j.points){
+    temp.push(p.temp);
+    humi.push(p.humi);
+    pres.push(p.pres);
+    lux.push(p.lux);
+  }
+  drawChart({temp,humi,pres,lux});
+}
+
+async function tick(){
+  await updateNow();
+  await updateHistory();
+}
+
+setInterval(tick, 3000);
+window.onload = tick;
+</script>
+</body>
+</html>
+)rawliteral";
+
+  server.send(200, "text/html", html);
+}
+
+// ===== Web：/data（即時）=====
+void handleData() {
+  recordVisitor();
+  bool alertFlag = (temp < 20 || temp > 30) || (humidity < 40 || humidity > 60);
+
+  DynamicJsonDocument doc(1024);
+  String modeStr = (currentMode==MODE_STA) ? "Online (STA)" :
+                   (currentMode==MODE_AP)  ? "AP Mode" : "Offline";
+  doc["mode"] = modeStr;
+
+  time_t now = time(nullptr);
+  struct tm* p_tm = localtime(&now);
+  char buf[30];
+  sprintf(buf, "%04d/%02d/%02d %02d:%02d:%02d",
+          p_tm->tm_year+1900, p_tm->tm_mon+1, p_tm->tm_mday,
+          p_tm->tm_hour, p_tm->tm_min, p_tm->tm_sec);
+  doc["time"] = String(buf);
+
+  doc["temp"] = isnan(temp) ? nullptr : temp;
+  doc["humi"] = isnan(humidity) ? nullptr : humidity;
+  doc["pres"] = isnan(pressure) ? nullptr : pressure;
+  doc["lux"]  = isnan(lux) ? nullptr : lux;
+
+  doc["location"] = locationInfo;
+  doc["alert"] = alertFlag;
+
+  // ✅ 加分：把 clients 也回傳給網頁顯示
+  doc["clients"] = (currentMode==MODE_AP) ? (int)getAPClientCount() : getSTAClientCount();
+
+  String output;
+  serializeJson(doc, output);
+  server.send(200, "application/json", output);
+}
+
+// ===== Web：/history（歷史）=====
+// 回傳格式：{ "count": n, "points":[{ts,temp,humi,pres,lux,clients}, ... old->new] }
+void handleHistory() {
+  recordVisitor();
+
+  int n = 120;
+  if (server.hasArg("n")) {
+    n = server.arg("n").toInt();
+  }
+  if (n < 5) n = 5;
+  if (n > 300) n = 300; // 避免太大造成 String 記憶體壓力
+
+  int count = dbCount();
+  if (count <= 0) {
+    server.send(200, "application/json", "{\"count\":0,\"points\":[]}");
+    return;
+  }
+  if (n > count) n = count;
+
+  String out;
+  out.reserve(1024 + n * 80);
+  out += "{\"count\":";
+  out += String(n);
+  out += ",\"points\":[";
+
+  // 我們要 old -> new，所以從 (n-1) 到 0
+  for (int k = n-1; k >= 0; k--) {
+    int idx = dbIndexFromNewest(k);
+    if (idx < 0) continue;
+
+    EnvData &d = envDB[idx];
+
+    out += "{";
+    out += "\"ts\":" + String(d.timestamp) + ",";
+    out += "\"temp\":" + String(d.temp, 2) + ",";
+    out += "\"humi\":" + String(d.humi, 2) + ",";
+    out += "\"pres\":" + String(d.pres, 2) + ",";
+    out += "\"lux\":"  + String(d.lux, 2)  + ",";
+    out += "\"clients\":" + String(d.clients);
+    out += "}";
+
+    if (k != 0) out += ",";
+  }
+
+  out += "]}";
+  server.send(200, "application/json", out);
+}
+
+// ===== setup =====
+void setup() {
+  Serial.begin(115200);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    while (true) {} // OLED 失敗直接停住
+  }
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0,0);
+  display.println("Starting...");
+  display.display();
+
+  dht.begin();
+  if (!bmp.begin()) Serial.println("找不到 BMP180");
+  if (!lightMeter.begin()) Serial.println("找不到 BH1750");
+
+  // 先試 STA
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid_STA, password_STA);
+  unsigned long startTime = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startTime < 8000) {
+    delay(500);
+    Serial.print(".");
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nSTA 模式成功連線");
+    // 時區：這裡你原本用 +8，若你要美國中部可改成 -6
+    configTime(8*3600, 0, "pool.ntp.org", "time.nist.gov");
+    currentMode = MODE_STA;
+    Serial.print("IP: "); Serial.println(WiFi.localIP());
+    getLocationFromIP();
+  } else {
+    Serial.println("\nSTA 失敗，啟動 AP 模式...");
+    WiFi.mode(WIFI_AP);
+    if (WiFi.softAP(ssid_AP, password_AP)) {
+      Serial.println("AP 模式已啟動");
+      Serial.print("SSID: "); Serial.println(ssid_AP);
+      Serial.print("IP: "); Serial.println(WiFi.softAPIP());
+      currentMode = MODE_AP;
+      lastAPClientTime = millis();
+    } else {
+      currentMode = MODE_OFFLINE;
+    }
+  }
+
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+  server.on("/history", handleHistory);
+  server.begin();
+  Serial.println("HTTP 伺服器已啟動");
+}
+
+// ===== loop =====
+void loop() {
+  server.handleClient();
+  unsigned long now = millis();
+
+  // === 1) 定時更新感測器（2 秒）===
+  if (now - lastSensorUpdate >= sensorInterval) {
+    lastSensorUpdate = now;
+
+    // DHT11：可能會讀到 NAN，所以有保護
+    float newTemp = dht.readTemperature();
+    float newHumi = dht.readHumidity();
+    if (!isnan(newTemp)) temp = newTemp;
+    if (!isnan(newHumi)) humidity = newHumi;
+
+    // BMP180：如果讀不到，event.pressure 可能是 0 或 NAN → 加保護
+    sensors_event_t event;
+    bmp.getEvent(&event);
+    if (isfinite(event.pressure) && event.pressure > 300 && event.pressure < 1200) {
+      pressure = event.pressure;
+    }
+
+    // BH1750：一般會直接有值
+    float l = lightMeter.readLightLevel();
+    if (isfinite(l) && l >= 0) lux = l;
+
+    // clients 計算
+    clients = (currentMode == MODE_AP) ? (int)getAPClientCount() : getSTAClientCount();
+
+    // ✅ 加分：把歷史資料存起來（建議 STA 才存，避免 AP/Offline 時時間戳不準）
+    if (currentMode == MODE_STA) {
+      unsigned long ts = (unsigned long)time(nullptr);
+      // 若 time 還沒校好，可能回傳很小的值，可簡單保護
+      if (ts > 100000) {
+        pushEnvDB(temp, humidity, pressure, lux, clients, ts);
+      }
+    }
+  }
+
+  // === 2) 定時更新 OLED（0.5 秒）===
+  if (now - lastOLEDUpdate >= oledInterval) {
+    lastOLEDUpdate = now;
+
+    bool alertFlag = (temp < 20 || temp > 30) || (humidity < 40 || humidity > 60);
+
+    display.clearDisplay();
+    if (alertFlag) {
+      display.setTextSize(2);
+      display.setCursor(0,0);
+      display.println("!ALERT!");
+      display.setTextSize(1);
+    } else {
+      display.setTextSize(1);
+      display.setCursor(0,0);
+      display.println("ESP8266 Weather");
+    }
+
+    display.setTextColor(SSD1306_WHITE, SSD1306_BLACK);
+    display.print("Mode: ");
+    if (currentMode == MODE_STA) {
+      display.println("Online");
+      display.println(WiFi.localIP());
+      display.println(locationInfo);
+      display.print("Clients: "); display.println(getSTAClientCount());
+    } else if (currentMode == MODE_AP) {
+      display.println("AP Mode");
+      display.println(WiFi.softAPIP());
+      display.print("Clients: "); display.println(getAPClientCount());
+
+      // 有人連線就刷新時間
+      if (getAPClientCount() > 0) lastAPClientTime = millis();
+
+      // 超時無人連線 → 關 Wi-Fi
+      if (millis() - lastAPClientTime >= AP_TIMEOUT) {
+        Serial.println("AP 無人連線，關閉 Wi-Fi 進入 OFFLINE 模式");
+        WiFi.softAPdisconnect(true);
+        WiFi.mode(WIFI_OFF);
+        currentMode = MODE_OFFLINE;
+      }
+    } else {
+      display.println("Offline");
+    }
+
+    // 溫濕度超標反白顯示
+    display.print("Temp: ");
+    display.setTextColor((temp>=20 && temp<=30) ? SSD1306_WHITE : SSD1306_BLACK,
+                         (temp>=20 && temp<=30) ? SSD1306_BLACK : SSD1306_WHITE);
+    display.print(temp); display.println(" C");
+
+    display.setTextColor(SSD1306_WHITE, SSD1306_BLACK);
+    display.print("Humi: ");
+    display.setTextColor((humidity>=40 && humidity<=60) ? SSD1306_WHITE : SSD1306_BLACK,
+                         (humidity>=40 && humidity<=60) ? SSD1306_BLACK : SSD1306_WHITE);
+    display.print(humidity); display.println(" %");
+
+    display.setTextColor(SSD1306_WHITE, SSD1306_BLACK);
+    display.print("Pres: "); display.print(pressure); display.println(" hPa");
+    display.print("Lux : "); display.print(lux); display.println(" lx");
+
+    display.display();
+  }
+}
